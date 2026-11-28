@@ -35,10 +35,11 @@ GENRES = [(28, 'Akcia'), (12, 'Dobrodružné'), (16, 'Animované'), (35, 'Koméd
 QORDER = {'2160': 3, '1080': 2, '720': 1, '480': 0}
 
 KRA_API = 'https://api.kra.sk'
-KRA_BASES = ['https://stream-cinema.online/kodi',
+KRA_BASES = KRA_BASES = ['https://cder.sk/kodi',
+             'https://cder.sk/api',
+             'https://cder.sk',
+             'https://stream-cinema.online/kodi',
              'https://stream-cinema.online/json',
-             'https://beta.plugin.sc2.zone/api',
-             'https://plugin.sc2.zone/api',
              'https://api.kra.sk/api']
 KRA_VER = '1.3'
 
@@ -286,21 +287,25 @@ def kra_http(url, payload=None, extra=None):
     body = json.dumps(payload).encode() if payload is not None else None
     req = urllib.request.Request(url, data=body, headers=h,
                                  method='POST' if body else 'GET')
+    raw = ''
     try:
         with urllib.request.urlopen(req, timeout=25) as r:
-            return json.loads(r.read().decode('utf-8', 'replace'))
+            raw = r.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
-        snip = ''
         try:
-            snip = e.read().decode('utf-8', 'replace')[:300].replace('\n', ' ')
+            snip = e.read().decode('utf-8', 'replace')[:250].replace('\n', ' ')
         except Exception:
-            pass
+            snip = ''
         xbmc.log('MKRA http %d %s :: %s' % (e.code, url, snip), xbmc.LOGWARNING)
         if e.code in (502, 503, 504):
             raise KraError('kra.sk práve neodpovedá (%d)' % e.code)
-        raise KraError('HTTP %d @ %s :: %s' % (e.code, url.split('?')[0], snip[:150]))
+        raise KraError('HTTP %d @ %s' % (e.code, url.split('?')[0]))
     except (urllib.error.URLError, socket.timeout) as e:
-        raise KraError('sieť: %s' % str(e)[:80])
+        raise KraError('sieť: %s' % str(e)[:70])
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise KraError('nie je JSON @ %s' % url.split('?')[0])
 
 
 def kra_login():
