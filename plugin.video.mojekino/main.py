@@ -1,4 +1,4 @@
- # -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 import sys, os, re, json, time, hashlib, uuid, socket, unicodedata
 import urllib.parse, urllib.request, urllib.error
 import xml.etree.ElementTree as ET
@@ -34,14 +34,16 @@ GENRES = [(28, 'Akcia'), (12, 'Dobrodružné'), (16, 'Animované'), (35, 'Koméd
           (878, 'Sci-fi'), (53, 'Thriller'), (99, 'Dokument'), (14, 'Fantasy')]
 QORDER = {'2160': 3, '1080': 2, '720': 1, '480': 0}
 
-KRA_API = 'https://api.kra.sk'
-KRA_BASES = KRA_BASES = ['https://cder.sk/kodi',
-             'https://cder.sk/api',
-             'https://cder.sk',
-             'https://stream-cinema.online/kodi',
-             'https://stream-cinema.online/json',
-             'https://api.kra.sk/api']
-KRA_VER = '1.3'
+KRA_API = 'https://kodi-test.onrender.com/api'
+KRA_TOKEN = '9ajdu4xyn1ig8nxsodr3'
+KRA_PAGE = 30
+KRA_GENRES = [('Action', 'Akcia'), ('Adventure', 'Dobrodružné'),
+              ('Animation', 'Animované'), ('Comedy', 'Komédia'),
+              ('Crime', 'Krimi'), ('Documentary', 'Dokument'),
+              ('Drama', 'Dráma'), ('Family', 'Rodinné'), ('Fantasy', 'Fantasy'),
+              ('Horror', 'Horor'), ('Romance', 'Romantické'),
+              ('Science Fiction', 'Sci-fi'), ('Thriller', 'Thriller')]
+FS_API = 'https://fastshare.cz/api/api_kodi.php'
 
 
 def _to64(v, n):
@@ -108,7 +110,10 @@ def conf():
     c.setdefault('maxsrc', 12)
     c.setdefault('kra_user', '')
     c.setdefault('kra_pass', '')
-    c.setdefault('kra_base', '')
+    c.setdefault('fs_user', '')
+    c.setdefault('fs_pass', '')
+    c.setdefault('fs_hash', '')
+    c.setdefault('fs_on', '1')
     return c
 
 
@@ -265,229 +270,260 @@ class Ws:
                                                     'User-Agent': UA})
 
 
-# ---------------- kra.sk ----------------
+# ---------------- kra.sk (stream-cinema backend) ----------------
 
 class KraError(Exception):
     pass
 
 
-def kra_uid():
-    c = conf()
-    if not c.get('kra_uuid'):
-        c['kra_uuid'] = uuid.uuid4().hex
-        jsave(_conf_file, c)
-    return c['kra_uuid']
-
-
-def kra_http(url, payload=None, extra=None):
-    h = {'User-Agent': UA, 'Accept': 'application/json',
-         'Content-Type': 'application/json'}
-    if extra:
-        h.update(extra)
-    body = json.dumps(payload).encode() if payload is not None else None
-    req = urllib.request.Request(url, data=body, headers=h,
-                                 method='POST' if body else 'GET')
-    raw = ''
+def kra_http(path, params=None):
+    p = {'access_token': KRA_TOKEN}
+    if params:
+        p.update(params)
+    url = (KRA_API + path) if path.startswith('/') else path
+    url += ('&' if '?' in url else '?') + urllib.parse.urlencode(p)
+    req = urllib.request.Request(url, headers={'User-Agent': UA,
+                                               'Accept': 'application/json'})
     try:
         with urllib.request.urlopen(req, timeout=25) as r:
             raw = r.read().decode('utf-8', 'replace')
     except urllib.error.HTTPError as e:
-        try:
-            snip = e.read().decode('utf-8', 'replace')[:250].replace('\n', ' ')
-        except Exception:
-            snip = ''
-        xbmc.log('MKRA http %d %s :: %s' % (e.code, url, snip), xbmc.LOGWARNING)
-        if e.code in (502, 503, 504):
-            raise KraError('kra.sk práve neodpovedá (%d)' % e.code)
-        raise KraError('HTTP %d @ %s' % (e.code, url.split('?')[0]))
+        xbmc.log('MKRA http %d %s' % (e.code, url), xbmc.LOGWARNING)
+        raise KraError('HTTP %d @ %s' % (e.code, path.split('?')[0]))
     except (urllib.error.URLError, socket.timeout) as e:
         raise KraError('sieť: %s' % str(e)[:70])
     try:
         return json.loads(raw)
     except ValueError:
-        raise KraError('nie je JSON @ %s' % url.split('?')[0])
+        raise KraError('odpoveď nie je JSON')
+    return {}
 
 
-def kra_login():
-    c = conf()
-    u, p = c.get('kra_user'), c.get('kra_pass')
-    if not u or not p:
-        raise KraError('Chýba prihlásenie na kra.sk (Nastavenia)')
-    r = kra_http(KRA_API + '/api/user/login',
-                 {'data': {'username': u, 'password': p}})
-    sid = r.get('session_id')
-    if not sid:
-        raise KraError('prihlásenie na kra.sk zlyhalo')
-    c = conf()
-    c['kra_sid'] = sid
-    c['kra_ts'] = time.time()
-    jsave(_conf_file, c)
-    return sid
+def kra_lang(d):
+    labels = d.get('i18n_info_labels') or []
+    for want in ('sk', 'cs'):
+        for l in labels:
+            if l.get('lang') == want:
+                return l
+    return labels[0] if labels else {}
 
 
-def kra_sid(force=False):
-    c = conf()
-    if not force and c.get('kra_sid'):
-        return c['kra_sid']
-    return kra_login()
+def kra_title(d):
+    l = kra_lang(d)
+    info = d.get('info_labels') or {}
+    return l.get('title') or info.get('originaltitle') or info.get('title') or '?'
 
 
-def kra_prm(extra=None):
-    prm = {'ver': KRA_VER, 'uid': kra_uid(), 'lang': 'sk', 'v': '0.5.6'}
-    try:
-        sid = conf().get('kra_sid')
-        if sid:
-            prm['session_id'] = sid
-    except Exception:
-        pass
-    if extra:
-        prm.update(extra)
-    return prm
-
-
-def kra_bases():
-    c = conf()
-    first = c.get('kra_base')
-    out = [first] if first else []
-    for b in KRA_BASES:
-        if b not in out:
-            out.append(b)
+def kra_art(d):
+    l = kra_lang(d)
+    art = l.get('art') or {}
+    out = {}
+    if art.get('poster'):
+        out['poster'] = art['poster']
+    if art.get('fanart'):
+        out['fanart'] = art['fanart']
+    if not out:
+        out['icon'] = _icon
     return out
 
 
-def kra_get(path, params=None):
-    if not conf().get('kra_sid'):
-        kra_sid()
-    errs = []
-    for b in kra_bases():
-        url = b.rstrip('/') + path
-        url += '?' + urllib.parse.urlencode(kra_prm(params))
-        try:
-            d = kra_http(url, extra={'X-Uuid': kra_uid()})
-        except KraError as e:
-            errs.append('%s -> %s' % (b, str(e)[:80]))
-            continue
-        if isinstance(d, dict) and ('menu' in d or 'strms' in d):
-            c = conf()
-            if c.get('kra_base') != b:
-                c['kra_base'] = b
-                jsave(_conf_file, c)
-            sysd = d.get('system') or {}
-            if 'msgERROR' in sysd:
-                m = sysd['msgERROR']
-                if isinstance(m, dict):
-                    i18 = m.get('i18n') or {}
-                    m = i18.get('sk') or i18.get('cs') or 'chyba'
-                raise KraError(str(m))
-            return d
-        errs.append('%s -> bez menu' % b)
-    raise KraError('katalóg nedostupný | ' + ' | '.join(errs)[:260])
+def kra_info(d):
+    l = kra_lang(d)
+    info = d.get('info_labels') or {}
+    y = info.get('year')
+    out = {'plot': (l.get('plot') or '')[:600],
+           'year': int(y) if y else 0,
+           'mediatype': 'movie' if info.get('mediatype') == 'movie' else 'video'}
+    if info.get('genre'):
+        out['genre'] = info['genre']
+    if info.get('duration'):
+        out['duration'] = int(info['duration'])
+    if info.get('mpaa'):
+        out['mpaa'] = info['mpaa']
+    if info.get('director'):
+        out['director'] = ', '.join(info['director'])
+    if info.get('season'):
+        out['season'] = int(info['season'])
+    if info.get('episode'):
+        out['episode'] = int(info['episode'])
+    return out
 
 
-def kra_ident(p):
-    if not p:
-        return ''
-    if p.startswith('http'):
-        d = kra_http(p + ('&' if '?' in p else '?') +
-                     urllib.parse.urlencode(kra_prm()),
-                     extra={'X-Uuid': kra_uid()})
-    else:
-        d = kra_get(p)
-    if not isinstance(d, dict):
-        return ''
-    ident = d.get('ident')
-    if not ident:
-        ident = (d.get('data') or {}).get('ident')
-    if not ident:
-        for s in d.get('strms') or []:
-            if s.get('ident'):
-                ident = s['ident']
-                break
-    return ident or ''
-
-
-def kra_link(p):
-    sid = conf().get('kra_sid') or kra_sid()
-    ident = kra_ident(p)
-    if not ident:
-        raise KraError('ident sa nenašiel')
+def kra_size(b):
     try:
-        ui = kra_http(KRA_API + '/api/user/info', {'session_id': sid})
-        dl = (ui.get('data') or {}).get('days_left')
-        if dl is not None and int(dl) <= 0:
-            raise KraError('kra.sk: predplatné skončilo')
-    except KraError:
-        raise
+        b = int(b)
     except Exception:
-        pass
-    r = kra_http(KRA_API + '/api/file/download',
-                 {'data': {'ident': ident}, 'session_id': sid})
-    link = (r.get('data') or {}).get('link')
-    if not link:
-        raise KraError('odkaz sa nepodarilo získať')
-    return link
+        return ''
+    if b <= 0:
+        return ''
+    for u in ('B', 'KB', 'MB', 'GB', 'TB'):
+        if b < 1024:
+            return '%d %s' % (b, u)
+        b //= 1024
+    return '%d PB' % b
+
+
+def kra_q(video):
+    try:
+        h = int((video or [{}])[0].get('height') or 0)
+    except Exception:
+        h = 0
+    if h >= 2000:
+        return 3
+    if h >= 1000:
+        return 2
+    if h >= 700:
+        return 1
+    return 0
+
+
+def kra_qname(q):
+    return ('SD', '720p', '1080p', '4K')[q]
+
+
+def kra_streams_list(media_id):
+    d = kra_http('/media/' + media_id + '/streams')
+    out = []
+    for s in d if isinstance(d, list) else []:
+        if not s.get('available', True):
+            continue
+        out.append(s)
+    out.sort(key=lambda s: (-kra_q(s.get('video')), -(int(s.get('size') or 0))))
+    return out
+
+
+def kra_langs(s):
+    out = []
+    for a in s.get('audio') or []:
+        lg = (a.get('language') or '').upper()
+        if lg and lg not in out:
+            out.append(lg)
+    return '/'.join(out)
+
+
+def kra_best(streams):
+    for s in streams:
+        if (s.get('provider') or '') == 'webshare' and kra_q(s.get('video')) >= 2:
+            return s
+    for s in streams:
+        if (s.get('provider') or '') == 'webshare':
+            return s
+    return streams[0] if streams else None
+
+
+def kra_play(prm):
+    prov = (prm.get('prov') or '').lower()
+    ident = prm.get('ident') or ''
+    url = prm.get('url') or ''
+    if prov == 'webshare' or (not prov and ident and not url):
+        c = creds()
+        if not c:
+            raise KraError('chýba prihlásenie na Webshare')
+        return Ws(c['u'], c['p']).play_url(ident)
+    if prov == 'fastshare':
+        h = conf().get('fs_hash')
+        if not url:
+            raise KraError('chýba odkaz Fastshare')
+        if h:
+            return url + '|' + urllib.parse.urlencode(
+                {'Cookie': 'FASTSHARE=' + h, 'User-Agent': UA})
+        raise KraError('Fastshare prihlásenie chýba (Nastavenia)')
+    if ident:
+        c = creds()
+        if c:
+            return Ws(c['u'], c['p']).play_url(ident)
+    if url:
+        return url
+    raise KraError('žiadny zdroj')
+
+
+def fs_login(user, pw):
+    url = '%s?process=login&login=%s&password=%s' % (
+        FS_API, urllib.parse.quote(user, safe=''), urllib.parse.quote(pw, safe=''))
+    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            d = json.loads(r.read().decode('utf-8', 'replace'))
+    except Exception as e:
+        xbmc.log('MKRA fastshare login: %s' % e, xbmc.LOGWARNING)
+        return ''
+    return ((d or {}).get('user') or {}).get('hash') or ''
+
+
+def kra_list(fname, params=None, page=1):
+    prm = {'size': KRA_PAGE}
+    if page > 1:
+        prm['from'] = (page - 1) * KRA_PAGE
+    if params:
+        prm.update(params)
+    d = kra_http('/media/filter/v2/' + fname, prm)
+    data = d.get('data') or []
+    total = (d.get('total') or {}).get('value') or d.get('total') or 0
+    return data, int(total or 0)
+
+
+def kra_add_item(d, kind):
+    info = kra_info(d)
+    y = info.get('year') or 0
+    title = kra_title(d)
+    prm = {'id': d.get('_id') or '', 'kind': kind, 't': title, 'y': y}
+    in_lib = lib_key(kind, title, str(y)) in lib_all()
+    lbl = 'Odobrať z knižnice' if in_lib else 'Do knižnice'
+    ctx = [(lbl, 'RunPlugin(%s?action=libtoggle&%s)' %
+            (_url, urllib.parse.urlencode({'t': title, 'y': y, 'kind': kind,
+                                           'id': d.get('_id') or '',
+                                           'poster': kra_art(d).get('poster', '')})))]
+    cnt = ((d.get('available_streams') or {}).get('count')) or 0
+    label = title
+    if y:
+        label += ' (%s)' % y
+    if cnt:
+        label += ' · %d×' % cnt
+    add(label, 'kradetail', prm, folder=True, art=kra_art(d), info=info, ctx=ctx)
+
+
+def kra_render(d, kind, m, extra=None, page=1):
+    data = d.get('data') if isinstance(d, dict) else d
+    data = data or []
+    if not data:
+        add('— nič sa nenašlo —', 'kra')
+        return
+    for it in data:
+        src = it.get('_source') or it
+        src.setdefault('_id', it.get('_id'))
+        kra_add_item(src, kind)
+    if len(data) >= KRA_PAGE - 2:
+        p = dict(extra or {})
+        p.update({'m': m, 'page': page + 1})
+        if kind:
+            p['kind'] = kind
+        add('Ďalšia strana', 'kralist', p)
+
+
+def kra_detail(media_id):
+    return kra_http('/media/' + media_id)
 
 
 def kra_probe():
     out = []
-    c = conf()
-    out.append('user=%s pass=%s sid=%s' % (
-        'ano' if c.get('kra_user') else 'nie',
-        'ano' if c.get('kra_pass') else 'nie',
-        'ano' if c.get('kra_sid') else 'nie'))
     try:
-        kra_login()
-        out.append('login OK')
+        d = kra_http('/media/filter/v2/popular', {'type': 'movie', 'size': 1,
+                                                  'sort': 'popularity', 'order': 'desc'})
+        n = (d.get('total') or {}).get('value') or d.get('total') or 0
+        out.append('katalóg OK, filmov: %s' % n)
     except Exception as e:
-        out.append('login FAIL: %s' % str(e)[:150])
-        xbmcgui.Dialog().textviewer('Diagnostika kra.sk 4', '\n'.join(out))
-        return
-    for b in kra_bases():
-        for p in ('/', '/menu', '/movies'):
-            url = b.rstrip('/') + p + '?' + urllib.parse.urlencode(kra_prm())
-            try:
-                d = kra_http(url, extra={'X-Uuid': kra_uid()})
-                k = 'menu' if isinstance(d, dict) and 'menu' in d else 'json'
-                out.append('%s%s -> OK %s' % (b, p, k))
-            except Exception as e:
-                out.append('%s%s -> %s' % (b, p, str(e)[:70]))
+        out.append('katalóg FAIL: %s' % str(e)[:120])
+    try:
+        d = kra_http('/media/filter/v2/popular', {'type': 'tvshow', 'size': 1})
+        out.append('seriály OK')
+    except Exception as e:
+        out.append('seriály FAIL: %s' % str(e)[:120])
+    c = creds()
+    out.append('webshare: %s' % ('áno' if c else 'nie'))
+    out.append('fastshare hash: %s' % ('áno' if conf().get('fs_hash') else 'nie'))
     txt = '\n'.join(out)
-    xbmc.log('=== MKRA PROBE4 ===\n' + txt, xbmc.LOGWARNING)
-    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 4', txt)
-
-
-def kra_render(d, cur):
-    if cur in ('/', ''):
-        add('Hľadať na kra.sk', 'krasearch', folder=True, art={'icon': _icon})
-    strms = d.get('strms')
-    if strms:
-        for s in sorted(strms, key=lambda x: -QORDER.get(str(x.get('quality') or ''), 0)):
-            q = s.get('quality') or '?'
-            label = '%s · %s · %s' % (q, s.get('lang') or '', s.get('size') or '')
-            add(label.strip(' ·'), 'krastream',
-                {'p': s.get('url') or s.get('ident') or ''},
-                folder=False, play=True,
-                info={'plot': (s.get('title') or '')[:200]})
-        return
-    for it in d.get('menu') or []:
-        t = it.get('type') or ''
-        url = it.get('url') or ''
-        title = it.get('title') or ''
-        if not url or not title or t in ('action', 'cmd'):
-            continue
-        if t == 'next':
-            title = 'Ďalšia strana'
-        art = it.get('art') or {}
-        if isinstance(art, str):
-            art = {'icon': art}
-        art.setdefault('icon', _icon)
-        info = it.get('info') or {}
-        if t == 'video':
-            add(title, 'krastream', {'p': url}, folder=False, play=True, art=art,
-                info={'plot': (info.get('plot') or '')[:300]})
-        else:
-            add(title, 'krabrowse', {'p': url}, folder=True, art=art,
-                info={'plot': (info.get('plot') or '')[:300]})
+    xbmc.log('=== MKRA PROBE5 ===\n' + txt, xbmc.LOGWARNING)
+    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 5', txt)
 
 
 def tmdb(path, **params):
@@ -671,30 +707,123 @@ try:
             media_list(tmdb('/search/' + kind, query=what).get('results', []), kind)
         xbmcplugin.endOfDirectory(H)
 
-    elif action == 'krabrowse':
-        cur = q.get('p') or '/'
-        kra_render(kra_get(cur), cur)
+    # ---- kra.sk ----
+
+    elif action == 'kra':
+        add('Filmy', 'kralist', {'m': 'popular', 'kind': 'movie'}, art={'icon': _icon})
+        add('Novinky filmy', 'kralist', {'m': 'news', 'kind': 'movie'},
+            art={'icon': _icon})
+        add('Seriály', 'kralist', {'m': 'popular', 'kind': 'tvshow'},
+            art={'icon': _icon})
+        add('Novinky seriály', 'kralist', {'m': 'news', 'kind': 'tvshow'},
+            art={'icon': _icon})
+        add('Žánre', 'kragenres', art={'icon': _icon})
+        add('Hľadať', 'krasearch', art={'icon': _icon})
+        add('Diagnostika kra.sk', 'kradiag', art={'icon': _icon})
         xbmcplugin.setContent(H, 'videos')
+        xbmcplugin.endOfDirectory(H)
+
+    elif action == 'kragenres':
+        for g, gl in KRA_GENRES:
+            add(gl, 'kragenre', {'g': g})
+        xbmcplugin.endOfDirectory(H)
+
+    elif action == 'kragenre':
+        kind = 'movie'
+        d, _t = kra_list('genre', {'type': kind, 'value': q['g'],
+                                   'sort': 'year', 'order': 'desc'}, page)
+        kra_render(d, kind, 'genre', {'g': q['g']}, page)
+        xbmcplugin.setContent(H, 'movies')
+        xbmcplugin.endOfDirectory(H)
+
+    elif action == 'kralist':
+        m = q.get('m') or 'popular'
+        kind = q.get('kind') or 'movie'
+        prm = {'type': kind, 'order': 'desc'}
+        if m == 'popular':
+            prm['sort'] = 'popularity'
+        elif m == 'news':
+            prm['sort'] = 'dateAdded'
+            prm['days'] = 60
+        elif m == 'trending':
+            prm['sort'] = 'trending'
+        d, _t = kra_list(m, prm, page)
+        kra_render(d, kind, m, {'kind': kind}, page)
+        xbmcplugin.setContent(H, 'movies' if kind == 'movie' else 'tvshows')
         xbmcplugin.endOfDirectory(H)
 
     elif action == 'krasearch':
         what = xbmcgui.Dialog().input('Hľadať na kra.sk')
         if what:
-            kra_render(kra_get('/Search/search-movies', {'search': what}), '/')
+            d, _t = kra_list('search', {'type': 'movie', 'value': what,
+                                        'sort': 'score', 'order': 'desc'})
+            kra_render(d, 'movie', 'search')
+        xbmcplugin.setContent(H, 'movies')
+        xbmcplugin.endOfDirectory(H)
+
+    elif action == 'kradetail':
+        mid = q.get('id')
+        if not mid:
+            xbmcplugin.endOfDirectory(H, succeeded=False)
+            sys.exit()
+        d = kra_detail(mid)
+        info = kra_info(d)
+        add('▶ Prehrať', 'krastreams', {'id': mid, 'auto': '1'}, folder=False,
+            play=True, art=kra_art(d), info=info)
+        add('Zdroje', 'krastreams', {'id': mid}, folder=True, art=kra_art(d),
+            info=info)
+        if (q.get('kind') or '') == 'tvshow' or info.get('mediatype') != 'movie':
+            kids, _t = kra_list('parent', {'value': mid, 'sort': 'episode'})
+            for e in kids:
+                src = e.get('_source') or e
+                src.setdefault('_id', e.get('_id'))
+                inf = kra_info(src)
+                lbl = 'S%02dE%02d · %s' % (inf.get('season') or 0,
+                                          inf.get('episode') or 0,
+                                          kra_title(src))
+                add(lbl, 'krastreams', {'id': src['_id'], 'auto': '1'},
+                    folder=False, play=True, art=kra_art(src), info=inf)
         xbmcplugin.setContent(H, 'videos')
         xbmcplugin.endOfDirectory(H)
+
+    elif action == 'krastreams':
+        mid = q.get('id')
+        if not mid:
+            xbmcplugin.setResolvedUrl(H, False, xbmcgui.ListItem())
+            sys.exit()
+        streams = kra_streams_list(mid)
+        if not streams:
+            raise KraError('žiadne zdroje')
+        if q.get('auto') == '1':
+            s = kra_best(streams)
+            prm = {'prov': s.get('provider') or '', 'ident': s.get('ident') or '',
+                   'url': s.get('download_url') or ''}
+            xbmcplugin.setResolvedUrl(H, True, xbmcgui.ListItem(path=kra_play(prm)))
+            sys.exit()
+        for s in streams:
+            lbl = '%s · %s · %s · %s' % (kra_qname(kra_q(s.get('video'))),
+                                         kra_langs(s) or '?',
+                                         (s.get('provider') or '').upper(),
+                                         kra_size(s.get('size')))
+            add(lbl, 'krastream', {'prov': s.get('provider') or '',
+                                   'ident': s.get('ident') or '',
+                                   'url': s.get('download_url') or ''},
+                folder=False, play=True,
+                info={'plot': (s.get('name') or '')[:300],
+                      'size': int(s.get('size') or 0)})
+        xbmcplugin.setContent(H, 'videos')
+        xbmcplugin.endOfDirectory(H)
+
+    elif action == 'krastream':
+        prm = {'prov': q.get('prov') or '', 'ident': q.get('ident') or '',
+               'url': q.get('url') or ''}
+        xbmcplugin.setResolvedUrl(H, True, xbmcgui.ListItem(path=kra_play(prm)))
 
     elif action == 'kradiag':
         kra_probe()
         xbmcplugin.endOfDirectory(H)
 
-    elif action == 'krastream':
-        p = q.get('p')
-        if not p:
-            xbmcplugin.setResolvedUrl(H, False, xbmcgui.ListItem())
-            sys.exit()
-        li = xbmcgui.ListItem(path=kra_link(p))
-        xbmcplugin.setResolvedUrl(H, True, li)
+    # ---- koniec kra.sk ----
 
     elif action == 'libtoggle':
         e = {'kind': q.get('kind', 'movie'), 't': q['t'], 'y': q.get('y', ''),
@@ -825,27 +954,25 @@ try:
         mq = d.input('Kvalita: 2160 / 1080 / 720 / 480', defaultt=c['minq'])
         if mq in ('2160', '1080', '720', '480'):
             c['minq'] = mq
-        ku = d.input('kra.sk užívateľ (prázdne = nezmeniť)',
-                     defaultt=c.get('kra_user', ''))
-        if ku != c.get('kra_user', ''):
-            c['kra_user'] = ku
-            c['kra_sid'] = ''
-            c['kra_base'] = ''
-        kp = d.input('kra.sk heslo (prázdne = nezmeniť)',
-                     defaultt=c.get('kra_pass', ''), option=xbmcgui.ALPHANUM_HIDE_INPUT)
-        if kp != c.get('kra_pass', ''):
-            c['kra_pass'] = kp
-            c['kra_sid'] = ''
-            c['kra_base'] = ''
+        fu = d.input('Fastshare užívateľ (prázdne = nezmeniť)', defaultt=c['fs_user'])
+        if fu != c['fs_user']:
+            c['fs_user'] = fu
+        fp = d.input('Fastshare heslo (prázdne = nezmeniť)',
+                     defaultt=c['fs_pass'], option=xbmcgui.ALPHANUM_HIDE_INPUT)
+        if fp != c['fs_pass']:
+            c['fs_pass'] = fp
+        if c['fs_user'] and c['fs_pass'] and (
+                fu != c['fs_user'] or fp != c['fs_pass'] or not c['fs_hash']):
+            h = fs_login(c['fs_user'], c['fs_pass'])
+            c['fs_hash'] = h
+            d.notification('Fastshare', 'prihlásené' if h else 'prihlásenie zlyhalo')
         jsave(_conf_file, c)
         d.ok('Nastavenia', 'Uložené: %s / %s' % (c['pref'], c['minq']))
 
     else:
         add('Filmy', 'movies')
         add('Seriály', 'tv')
-        if conf().get('kra_user'):
-            add('kra.sk', 'krabrowse', {'p': '/'}, art={'icon': _icon})
-            add('Diagnostika kra.sk', 'kradiag', art={'icon': _icon})
+        add('kra.sk', 'kra', art={'icon': _icon})
         add('Knižnica', 'library')
         add('Pokračovať v sledovaní', 'continue')
         add('Hľadať na Webshare', 'wssearch')
