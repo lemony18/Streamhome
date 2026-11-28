@@ -344,12 +344,15 @@ def kra_prm(extra=None):
         prm.update(extra)
     return prm
 
-def KRA_BASES = ['https://cder.sk/kodi',
-             'https://cder.sk/api',
-             'https://cder.sk',
-             'https://stream-cinema.online/kodi',
-             'https://stream-cinema.online/json',
-             'https://api.kra.sk/api']
+
+def kra_bases():
+    c = conf()
+    first = c.get('kra_base')
+    out = [first] if first else []
+    for b in KRA_BASES:
+        if b not in out:
+            out.append(b)
+    return out
 
 
 def kra_get(path, params=None):
