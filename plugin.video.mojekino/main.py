@@ -43,7 +43,11 @@ KRA_GENRES = [('Action', 'Akcia'), ('Adventure', 'Dobrodružné'),
               ('Drama', 'Dráma'), ('Family', 'Rodinné'), ('Fantasy', 'Fantasy'),
               ('Horror', 'Horor'), ('Romance', 'Romantické'),
               ('Science Fiction', 'Sci-fi'), ('Thriller', 'Thriller')]
-FS_API = 'https://fastshare.cz/api/api_kodi.php'
+
+HS_API = 'https://api.hellspy.to/gw'
+HS_HEADERS = {'User-Agent': UA, 'Accept': 'application/json',
+              'Referer': 'https://www.hellspy.to/'}
+HS_MAX = 8
 
 
 def _to64(v, n):
@@ -108,12 +112,7 @@ def conf():
     c.setdefault('pref', 'any')
     c.setdefault('minq', '1080')
     c.setdefault('maxsrc', 12)
-    c.setdefault('kra_user', '')
-    c.setdefault('kra_pass', '')
-    c.setdefault('fs_user', '')
-    c.setdefault('fs_pass', '')
-    c.setdefault('fs_hash', '')
-    c.setdefault('fs_on', '1')
+    c.setdefault('hs_on', '1')
     return c
 
 
@@ -270,6 +269,139 @@ class Ws:
                                                     'User-Agent': UA})
 
 
+# ---------------- Hellspy (free) ----------------
+
+class HsError(Exception):
+    pass
+
+
+def hs_http(path):
+    req = urllib.request.Request(HS_API + path, headers=HS_HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.loads(r.read().decode('utf-8', 'replace'))
+    except urllib.error.HTTPError as e:
+        raise HsError('HTTP %d @ hellspy' % e.code)
+    except (urllib.error.URLError, socket.timeout) as e:
+        raise HsError('sieť: %s' % str(e)[:60])
+    except ValueError:
+        raise HsError('odpoveď nie je JSON')
+
+
+def hs_search(query):
+    ck = 'h:' + norm(query)
+    hit = cache_get(ck)
+    if hit is not None:
+        return hit
+    d = hs_http('/search?' + urllib.parse.urlencode(
+        {'query': query, 'offset': 0, 'limit': 64}))
+    out = []
+    for it in d.get('items') or []:
+        if it.get('objectType') != 'GWSearchVideo':
+            continue
+        if not it.get('id') or not it.get('fileHash'):
+            continue
+        it['title'] = it.get('title') or it.get('name') or ''
+        if not it['title']:
+            continue
+        out.append(it)
+    cache_put(ck, out)
+    return out
+
+
+def hs_detail(video_id, file_hash):
+    d = hs_http('/video/%s/%s' % (video_id, file_hash))
+    conv = d.get('conversions') or {}
+    out = []
+    for k, u in conv.items():
+        try:
+            q = int(k)
+        except Exception:
+            continue
+        if not u:
+            continue
+        if u.startswith('//'):
+            u = 'https:' + u
+        out.append((q, u))
+    out.sort(key=lambda x: -x[0])
+    if not out and d.get('download'):
+        u = d['download']
+        if u.startswith('//'):
+            u = 'https:' + u
+        out.append((0, u))
+    return out, (d.get('subtitles') or []), (d.get('title') or '')
+
+
+def hs_collect(titles, year):
+    if conf().get('hs_on') != '1':
+        return []
+    titles = [t for t in titles if t]
+    queries = []
+    for t in titles:
+        for qq in (('%s %s' % (t, year)).strip(), t):
+            if qq and qq not in queries:
+                queries.append(qq)
+    scored = {}
+    for query in queries[:4]:
+        try:
+            res = hs_search(query)
+        except HsError as e:
+            xbmc.log('MKRA hs_collect: %s' % e, xbmc.LOGWARNING)
+            continue
+        for it in res:
+            sc = 0
+            for t in titles:
+                sc = max(sc, match_score(it.get('title') or '', t, year))
+            if sc > 0 and int(it.get('size') or 0) > 30 * 1024 * 1024:
+                scored[str(it['id'])] = (sc, it)
+    out = list(scored.values())
+    out.sort(key=lambda x: -x[0])
+    return out[:HS_MAX]
+
+
+def hs_best(video_id, file_hash):
+    conv, subs, _t = hs_detail(video_id, file_hash)
+    if not conv:
+        raise HsError('Hellspy nevrátil odkaz')
+    url = conv[0][1]
+    sub = ''
+    for s in subs:
+        lg = (s.get('language') or '').lower()
+        if lg in ('sk', 'cz', 'cs') and s.get('link'):
+            sub = s['link']
+            if sub.startswith('//'):
+                sub = 'https:' + sub
+            break
+    return url, sub
+
+
+def hs_list(query, title, year, ot=''):
+    try:
+        res = hs_collect([title or query, ot], year)
+    except HsError as e:
+        err(e)
+        return
+    if not res:
+        add('— na Hellspy nič —', 'hssearch', {'q': title or query})
+        return
+    for sc, it in res:
+        conv, subs, ttl = ([], [], '')
+        try:
+            conv, subs, ttl = hs_detail(it['id'], it['fileHash'])
+        except HsError:
+            pass
+        qq = conv[0][0] if conv else 0
+        lbl = '%s · %s · %s' % (kra_qname(QORDER.get(str(qq), 0) if qq else 0),
+                                (it.get('title') or '')[:70],
+                                fmt_size(it.get('size') or 0))
+        info = {'plot': (it.get('title') or '')[:300],
+                'size': int(it.get('size') or 0)}
+        if qq:
+            info['duration'] = int(it.get('duration') or 0)
+        add(lbl, 'hsplay', {'id': it['id'], 'h': it['fileHash']},
+            folder=False, play=True, info=info)
+
+
 # ---------------- kra.sk (stream-cinema backend) ----------------
 
 class KraError(Exception):
@@ -296,7 +428,6 @@ def kra_http(path, params=None):
         return json.loads(raw)
     except ValueError:
         raise KraError('odpoveď nie je JSON')
-    return {}
 
 
 def kra_lang(d):
@@ -385,7 +516,9 @@ def kra_streams_list(media_id):
     d = kra_http('/media/' + media_id + '/streams')
     out = []
     for s in d if isinstance(d, list) else []:
-        if not s.get('available', True):
+        if (s.get('provider') or '') != 'webshare':
+            continue
+        if not s.get('available', True) or not s.get('ident'):
             continue
         out.append(s)
     out.sort(key=lambda s: (-kra_q(s.get('video')), -(int(s.get('size') or 0))))
@@ -403,51 +536,19 @@ def kra_langs(s):
 
 def kra_best(streams):
     for s in streams:
-        if (s.get('provider') or '') == 'webshare' and kra_q(s.get('video')) >= 2:
-            return s
-    for s in streams:
-        if (s.get('provider') or '') == 'webshare':
+        if kra_q(s.get('video')) >= 2:
             return s
     return streams[0] if streams else None
 
 
 def kra_play(prm):
-    prov = (prm.get('prov') or '').lower()
     ident = prm.get('ident') or ''
-    url = prm.get('url') or ''
-    if prov == 'webshare' or (not prov and ident and not url):
-        c = creds()
-        if not c:
-            raise KraError('chýba prihlásenie na Webshare')
-        return Ws(c['u'], c['p']).play_url(ident)
-    if prov == 'fastshare':
-        h = conf().get('fs_hash')
-        if not url:
-            raise KraError('chýba odkaz Fastshare')
-        if h:
-            return url + '|' + urllib.parse.urlencode(
-                {'Cookie': 'FASTSHARE=' + h, 'User-Agent': UA})
-        raise KraError('Fastshare prihlásenie chýba (Nastavenia)')
-    if ident:
-        c = creds()
-        if c:
-            return Ws(c['u'], c['p']).play_url(ident)
-    if url:
-        return url
-    raise KraError('žiadny zdroj')
-
-
-def fs_login(user, pw):
-    url = '%s?process=login&login=%s&password=%s' % (
-        FS_API, urllib.parse.quote(user, safe=''), urllib.parse.quote(pw, safe=''))
-    req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            d = json.loads(r.read().decode('utf-8', 'replace'))
-    except Exception as e:
-        xbmc.log('MKRA fastshare login: %s' % e, xbmc.LOGWARNING)
-        return ''
-    return ((d or {}).get('user') or {}).get('hash') or ''
+    if not ident:
+        raise KraError('chýba ident')
+    c = creds()
+    if not c:
+        raise KraError('chýba prihlásenie na Webshare')
+    return Ws(c['u'], c['p']).play_url(ident)
 
 
 def kra_list(fname, params=None, page=1):
@@ -466,7 +567,8 @@ def kra_add_item(d, kind):
     info = kra_info(d)
     y = info.get('year') or 0
     title = kra_title(d)
-    prm = {'id': d.get('_id') or '', 'kind': kind, 't': title, 'y': y}
+    prm = {'id': d.get('_id') or '', 'kind': kind, 't': title, 'y': y,
+           'ot': (d.get('info_labels') or {}).get('originaltitle') or ''}
     in_lib = lib_key(kind, title, str(y)) in lib_all()
     lbl = 'Odobrať z knižnice' if in_lib else 'Do knižnice'
     ctx = [(lbl, 'RunPlugin(%s?action=libtoggle&%s)' %
@@ -520,10 +622,14 @@ def kra_probe():
         out.append('seriály FAIL: %s' % str(e)[:120])
     c = creds()
     out.append('webshare: %s' % ('áno' if c else 'nie'))
-    out.append('fastshare hash: %s' % ('áno' if conf().get('fs_hash') else 'nie'))
+    try:
+        res = hs_search('spider man')
+        out.append('hellspy OK, nájdené: %d' % len(res))
+    except Exception as e:
+        out.append('hellspy FAIL: %s' % str(e)[:120])
     txt = '\n'.join(out)
-    xbmc.log('=== MKRA PROBE5 ===\n' + txt, xbmc.LOGWARNING)
-    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 5', txt)
+    xbmc.log('=== MKRA PROBE6 ===\n' + txt, xbmc.LOGWARNING)
+    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 6', txt)
 
 
 def tmdb(path, **params):
@@ -740,6 +846,7 @@ try:
         m = q.get('m') or 'popular'
         kind = q.get('kind') or 'movie'
         prm = {'type': kind, 'order': 'desc'}
+        extra = {'kind': kind}
         if m == 'popular':
             prm['sort'] = 'popularity'
         elif m == 'news':
@@ -747,8 +854,16 @@ try:
             prm['days'] = 60
         elif m == 'trending':
             prm['sort'] = 'trending'
+        elif m == 'genre':
+            prm['sort'] = 'year'
+            prm['value'] = q.get('g') or ''
+            extra['g'] = q.get('g') or ''
+        elif m == 'search':
+            prm['sort'] = 'score'
+            prm['value'] = q.get('v') or ''
+            extra['v'] = q.get('v') or ''
         d, _t = kra_list(m, prm, page)
-        kra_render(d, kind, m, {'kind': kind}, page)
+        kra_render(d, kind, m, extra, page)
         xbmcplugin.setContent(H, 'movies' if kind == 'movie' else 'tvshows')
         xbmcplugin.endOfDirectory(H)
 
@@ -757,7 +872,7 @@ try:
         if what:
             d, _t = kra_list('search', {'type': 'movie', 'value': what,
                                         'sort': 'score', 'order': 'desc'})
-            kra_render(d, 'movie', 'search')
+            kra_render(d, 'movie', 'search', {'v': what})
         xbmcplugin.setContent(H, 'movies')
         xbmcplugin.endOfDirectory(H)
 
@@ -768,12 +883,18 @@ try:
             sys.exit()
         d = kra_detail(mid)
         info = kra_info(d)
-        add('▶ Prehrať', 'krastreams', {'id': mid, 'auto': '1'}, folder=False,
-            play=True, art=kra_art(d), info=info)
-        add('Zdroje', 'krastreams', {'id': mid}, folder=True, art=kra_art(d),
+        title = kra_title(d)
+        year = str(info.get('year') or '')
+        ot = (d.get('info_labels') or {}).get('originaltitle') or ''
+        base = {'t': title, 'y': year, 'ot': ot, 'kind': q.get('kind') or 'movie'}
+        add('▶ Prehrať (Webshare)', 'krastreams', {'id': mid, 'auto': '1'},
+            folder=False, play=True, art=kra_art(d), info=info)
+        add('Zdroje Webshare', 'krastreams', {'id': mid}, folder=True,
+            art=kra_art(d), info=info)
+        add('Hľadať na Hellspy', 'hssources', base, folder=True, art={'icon': _icon},
             info=info)
         if (q.get('kind') or '') == 'tvshow' or info.get('mediatype') != 'movie':
-            kids, _t = kra_list('parent', {'value': mid, 'sort': 'episode'})
+            kids, _t = kra_list('parent', {'value': mid, 'sort': 'episode', 'size': 300})
             for e in kids:
                 src = e.get('_source') or e
                 src.setdefault('_id', e.get('_id'))
@@ -793,21 +914,16 @@ try:
             sys.exit()
         streams = kra_streams_list(mid)
         if not streams:
-            raise KraError('žiadne zdroje')
+            raise KraError('žiadne Webshare zdroje — skús Hellspy')
         if q.get('auto') == '1':
             s = kra_best(streams)
-            prm = {'prov': s.get('provider') or '', 'ident': s.get('ident') or '',
-                   'url': s.get('download_url') or ''}
-            xbmcplugin.setResolvedUrl(H, True, xbmcgui.ListItem(path=kra_play(prm)))
+            xbmcplugin.setResolvedUrl(H, True, xbmcgui.ListItem(
+                path=kra_play({'ident': s.get('ident') or ''})))
             sys.exit()
         for s in streams:
-            lbl = '%s · %s · %s · %s' % (kra_qname(kra_q(s.get('video'))),
-                                         kra_langs(s) or '?',
-                                         (s.get('provider') or '').upper(),
-                                         kra_size(s.get('size')))
-            add(lbl, 'krastream', {'prov': s.get('provider') or '',
-                                   'ident': s.get('ident') or '',
-                                   'url': s.get('download_url') or ''},
+            lbl = '%s · %s · %s' % (kra_qname(kra_q(s.get('video'))),
+                                    kra_langs(s) or '?', kra_size(s.get('size')))
+            add(lbl, 'krastream', {'ident': s.get('ident') or ''},
                 folder=False, play=True,
                 info={'plot': (s.get('name') or '')[:300],
                       'size': int(s.get('size') or 0)})
@@ -815,15 +931,43 @@ try:
         xbmcplugin.endOfDirectory(H)
 
     elif action == 'krastream':
-        prm = {'prov': q.get('prov') or '', 'ident': q.get('ident') or '',
-               'url': q.get('url') or ''}
-        xbmcplugin.setResolvedUrl(H, True, xbmcgui.ListItem(path=kra_play(prm)))
+        xbmcplugin.setResolvedUrl(H, True,
+                                  xbmcgui.ListItem(path=kra_play({'ident': q.get('ident') or ''})))
 
     elif action == 'kradiag':
         kra_probe()
         xbmcplugin.endOfDirectory(H)
 
-    # ---- koniec kra.sk ----
+    # ---- Hellspy ----
+
+    elif action == 'hssearch':
+        what = xbmcgui.Dialog().input('Hľadať na Hellspy', defaultt=q.get('q', ''))
+        if what:
+            hs_list(what, '', '')
+        xbmcplugin.setContent(H, 'videos')
+        xbmcplugin.endOfDirectory(H)
+
+    elif action == 'hssources':
+        title = q.get('t') or ''
+        year = q.get('y') or ''
+        ot = q.get('ot') or ''
+        hs_list('%s %s' % (title, year), title, year, ot)
+        xbmcplugin.setContent(H, 'videos')
+        xbmcplugin.endOfDirectory(H)
+
+    elif action == 'hsplay':
+        vid = q.get('id') or ''
+        hsh = q.get('h') or ''
+        if not vid or not hsh:
+            xbmcplugin.setResolvedUrl(H, False, xbmcgui.ListItem())
+            sys.exit()
+        url, sub = hs_best(vid, hsh)
+        li = xbmcgui.ListItem(path=url)
+        if sub:
+            li.setSubtitles([sub])
+        xbmcplugin.setResolvedUrl(H, True, li)
+
+    # ---- koniec Hellspy ----
 
     elif action == 'libtoggle':
         e = {'kind': q.get('kind', 'movie'), 't': q['t'], 'y': q.get('y', ''),
@@ -878,25 +1022,24 @@ try:
         xbmcplugin.endOfDirectory(H)
 
     elif action == 'sources':
-        c = creds()
-        if not c:
-            xbmcplugin.endOfDirectory(H, succeeded=False)
-            sys.exit()
         title, year = q['t'], q.get('y') or ''
         kind = q.get('kind', 'movie')
         if kind == 'tv' and q.get('id'):
             add('Epizódy', 'episodes', {'id': q['id'], 't': title}, folder=True)
         base = {'t': title, 'y': year, 'kind': kind, 'id': q.get('id', '')}
-        res = collect_sources(Ws(c['u'], c['p']), [title, q.get('ot', '')], year)
-        if not res:
-            add('— nič sa nenašlo, skús iný názov —', 'sources', {'t': title})
-            add('Hľadať ručne na Webshare', 'wssearch', {'q': title})
-        else:
-            add('▶ Prehrať najlepší zdroj', 'play',
+        c = creds()
+        res = collect_sources(Ws(c['u'], c['p']), [title, q.get('ot', '')], year) if c else []
+        if res:
+            add('▶ Prehrať najlepší zdroj (Webshare)', 'play',
                 dict(base, ident=res[0][1]['ident']), folder=False, play=True)
             for sc, f in res:
-                add(f['name'], 'play', dict(base, ident=f['ident']), folder=False,
-                    play=True, info={'plot': fmt_size(f['size'])})
+                add('WS · ' + f['name'], 'play', dict(base, ident=f['ident']),
+                    folder=False, play=True, info={'plot': fmt_size(f['size'])})
+        add('Hľadať na Hellspy', 'hssources',
+            {'t': title, 'y': year, 'ot': q.get('ot', '')}, folder=True,
+            art={'icon': _icon})
+        if not res:
+            add('Hľadať ručne na Webshare', 'wssearch', {'q': title})
         xbmcplugin.endOfDirectory(H)
 
     elif action == 'episodes':
@@ -954,32 +1097,24 @@ try:
         mq = d.input('Kvalita: 2160 / 1080 / 720 / 480', defaultt=c['minq'])
         if mq in ('2160', '1080', '720', '480'):
             c['minq'] = mq
-        fu = d.input('Fastshare užívateľ (prázdne = nezmeniť)', defaultt=c['fs_user'])
-        if fu != c['fs_user']:
-            c['fs_user'] = fu
-        fp = d.input('Fastshare heslo (prázdne = nezmeniť)',
-                     defaultt=c['fs_pass'], option=xbmcgui.ALPHANUM_HIDE_INPUT)
-        if fp != c['fs_pass']:
-            c['fs_pass'] = fp
-        if c['fs_user'] and c['fs_pass'] and (
-                fu != c['fs_user'] or fp != c['fs_pass'] or not c['fs_hash']):
-            h = fs_login(c['fs_user'], c['fs_pass'])
-            c['fs_hash'] = h
-            d.notification('Fastshare', 'prihlásené' if h else 'prihlásenie zlyhalo')
+        hs = d.input('Hellspy zapnuté: 1 / 0', defaultt=c['hs_on'])
+        if hs in ('0', '1'):
+            c['hs_on'] = hs
         jsave(_conf_file, c)
-        d.ok('Nastavenia', 'Uložené: %s / %s' % (c['pref'], c['minq']))
+        d.ok('Nastavenia', 'Uložené: %s / %s / HS %s' % (c['pref'], c['minq'], c['hs_on']))
 
     else:
         add('Filmy', 'movies')
         add('Seriály', 'tv')
         add('kra.sk', 'kra', art={'icon': _icon})
+        add('Hellspy', 'hssearch', art={'icon': _icon})
         add('Knižnica', 'library')
         add('Pokračovať v sledovaní', 'continue')
         add('Hľadať na Webshare', 'wssearch')
         add('Nastavenia', 'settings')
         xbmcplugin.endOfDirectory(H)
 
-except (WsError, KraError) as e:
+except (WsError, KraError, HsError) as e:
     err(e)
     xbmcplugin.endOfDirectory(H, succeeded=False)
 except Exception as e:
