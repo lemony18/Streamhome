@@ -131,6 +131,16 @@ def creds():
     return {'u': u, 'p': p}
 
 
+def dev_uuid():
+    c = jload(_conf_file)
+    u = c.get('duuid') or ''
+    if not u:
+        u = str(uuid.uuid4())
+        c['duuid'] = u
+        jsave(_conf_file, c)
+    return u
+
+
 def cache_get(key):
     e = jload(_cache_file).get(key)
     if e and time.time() - e['ts'] < CACHE_TTL:
@@ -209,11 +219,12 @@ class Ws:
                 continue
             if root.findtext('status') == 'OK':
                 return root
-            er = root.findtext('error') or 'unknown'
+            st = root.findtext('status') or '?'
+            er = root.findtext('error') or ''
             if er == 'Too many requests' and a < retries - 1:
                 time.sleep(BACKOFF[min(a, len(BACKOFF) - 1)])
                 continue
-            raise WsError(er)
+            raise WsError(er or ('%s/%s' % (fnct, st)))
         raise WsError('network')
 
     def login(self):
@@ -253,20 +264,29 @@ class Ws:
         prot = self._call('file_protected', pd).findtext('protected')
         if prot == '1' and not password:
             raise WsError('protected', 'heslo')
-        data = {'ident': ident, 'wst': self.tok, 'download_type': 'video_stream',
-                'device_uuid': _addon.getSetting('duuid')}
+        pw = {}
         if password:
             salt = self._call('file_password_salt', pd).findtext('salt')
             if salt:
-                data['password'] = hashlib.sha1(
+                pw['password'] = hashlib.sha1(
                     md5crypt(password, salt).encode()).hexdigest()
             else:
-                data['password'] = password
-        link = self._call('file_link', data).findtext('link')
-        if not link:
-            raise WsError('link', 'prazdny')
-        return link + '|' + urllib.parse.urlencode({'Cookie': 'wst=' + self.tok,
-                                                    'User-Agent': UA})
+                pw['password'] = password
+        fails = []
+        for dt in ('video_stream', 'file_download'):
+            data = {'ident': ident, 'wst': self.tok, 'download_type': dt,
+                    'device_uuid': dev_uuid()}
+            data.update(pw)
+            try:
+                link = self._call('file_link', data).findtext('link')
+            except WsError as e:
+                fails.append('%s: %s' % (dt, e.code))
+                continue
+            if link:
+                return link + '|' + urllib.parse.urlencode(
+                    {'Cookie': 'wst=' + self.tok, 'User-Agent': UA})
+            fails.append('%s: prazdny link' % dt)
+        raise WsError('link', ' | '.join(fails))
 
 
 # ---------------- Hellspy (free) ----------------
@@ -673,29 +693,45 @@ def kra_probe():
                 out.append('WS odkaz OK, %d znakov' % len(u))
                 xbmc.log('MKRA odkaz: %s' % u.split('|')[0], xbmc.LOGWARNING)
             except Exception as e:
-                out.append('WS odkaz FAIL: %s' % str(e)[:150])
+                out.append('WS odkaz FAIL: %s' % str(e)[:200])
         fslist = [x for x in sl if kra_prov(x) == 'fastshare']
         if fslist:
             dl = fslist[0].get('download_url') or ''
             try:
-                req = urllib.request.Request(dl, headers={'User-Agent': UA,
-                                                          'Referer': 'https://fastshare.cloud/'},
-                                             method='HEAD')
-                with urllib.request.urlopen(req, timeout=20) as r:
-                    out.append('FS link %d, typ %s' % (r.status,
-                                                       r.headers.get('Content-Type') or '?'))
-            except urllib.error.HTTPError as e:
-                out.append('FS link FAIL HTTP %d' % e.code)
+                req = urllib.request.Request(
+                    dl, headers={'User-Agent': UA,
+                                 'Referer': 'https://fastshare.cloud/'})
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    code = r.status
+                    ctype = r.headers.get('Content-Type') or '?'
+                    body = r.read(60000).decode('utf-8', 'replace')
+                out.append('FS %d, typ %s, %d znakov' % (code, ctype, len(body)))
+                low = body.lower()
+                kw = [k for k in ('stahnout', 'stáhnout', 'download', 'countdown',
+                                  'captcha', 'premium', 'rychlost', 'cekejte')
+                      if k in low]
+                out.append('kľúčové slová: %s' % (', '.join(kw) or 'žiadne'))
+                vids = re.findall(r'https?://[^\s"\'<>]+\.(?:mkv|mp4|avi)', body)
+                out.append('video URL: %d' % len(vids))
+                for v in vids[:2]:
+                    out.append('  ' + v[:150])
+                seen = []
+                for h in re.findall(r'(?:href|src|action)\s*=\s*["\']([^"\']{4,200})["\']', body):
+                    if h not in seen:
+                        seen.append(h)
+                out.append('odkazy:')
+                for h in seen[:8]:
+                    out.append('  ' + h[:120])
             except Exception as e:
-                out.append('FS link FAIL: %s' % str(e)[:120])
+                out.append('FS FAIL: %s' % str(e)[:150])
     try:
         res = hs_search('spider man')
         out.append('hellspy OK, nájdené: %d' % len(res))
     except Exception as e:
         out.append('hellspy FAIL: %s' % str(e)[:120])
     txt = '\n'.join(out)
-    xbmc.log('=== MKRA PROBE7 ===\n' + txt, xbmc.LOGWARNING)
-    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 7', txt)
+    xbmc.log('=== MKRA PROBE8 ===\n' + txt, xbmc.LOGWARNING)
+    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 8', txt)
 
 
 def tmdb(path, **params):
