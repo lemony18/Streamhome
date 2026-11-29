@@ -559,8 +559,14 @@ def kra_list(fname, params=None, page=1):
         prm.update(params)
     d = kra_http('/media/filter/v2/' + fname, prm)
     data = d.get('data') or []
-    total = (d.get('total') or {}).get('value') or d.get('total') or 0
-    return data, int(total or 0)
+    t = d.get('total')
+    if isinstance(t, dict):
+        t = t.get('value')
+    try:
+        total = int(t or 0)
+    except Exception:
+        total = 0
+    return data, total
 
 
 def kra_add_item(d, kind):
@@ -586,7 +592,7 @@ def kra_add_item(d, kind):
 
 def kra_render(d, kind, m, extra=None, page=1):
     data = d.get('data') if isinstance(d, dict) else d
-    data = data or []
+    data = [x for x in (data or []) if isinstance(x, dict)]
     if not data:
         add('— nič sa nenašlo —', 'kra')
         return
@@ -611,8 +617,10 @@ def kra_probe():
     try:
         d = kra_http('/media/filter/v2/popular', {'type': 'movie', 'size': 1,
                                                   'sort': 'popularity', 'order': 'desc'})
-        n = (d.get('total') or {}).get('value') or d.get('total') or 0
-        out.append('katalóg OK, filmov: %s' % n)
+        t = d.get('total')
+        if isinstance(t, dict):
+            t = t.get('value')
+        out.append('katalóg OK, filmov: %s' % t)
     except Exception as e:
         out.append('katalóg FAIL: %s' % str(e)[:120])
     try:
