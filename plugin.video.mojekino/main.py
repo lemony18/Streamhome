@@ -34,8 +34,10 @@ GENRES = [(28, 'Akcia'), (12, 'Dobrodružné'), (16, 'Animované'), (35, 'Koméd
           (878, 'Sci-fi'), (53, 'Thriller'), (99, 'Dokument'), (14, 'Fantasy')]
 QORDER = {'2160': 3, '1080': 2, '720': 1, '480': 0}
 
-KRA_API = 'https://kodi-test.onrender.com/api'
+KRA_TEST = 'https://kodi-test.onrender.com/api'
+KRA_SC = 'https://stream-cinema.online/kodi'
 KRA_TOKEN = '9ajdu4xyn1ig8nxsodr3'
+KRA_VER = '1.3.26'
 KRA_PAGE = 30
 KRA_GENRES = [('Action', 'Akcia'), ('Adventure', 'Dobrodružné'),
               ('Animation', 'Animované'), ('Comedy', 'Komédia'),
@@ -43,6 +45,8 @@ KRA_GENRES = [('Action', 'Akcia'), ('Adventure', 'Dobrodružné'),
               ('Drama', 'Dráma'), ('Family', 'Rodinné'), ('Fantasy', 'Fantasy'),
               ('Horror', 'Horor'), ('Romance', 'Romantické'),
               ('Science Fiction', 'Sci-fi'), ('Thriller', 'Thriller')]
+
+FS_FREE = 'https://fastshare.cz/free/?lang=cs&u='
 
 HS_API = 'https://api.hellspy.to/gw'
 HS_HEADERS = {'User-Agent': UA, 'Accept': 'application/json',
@@ -113,6 +117,7 @@ def conf():
     c.setdefault('minq', '1080')
     c.setdefault('maxsrc', 12)
     c.setdefault('hs_on', '1')
+    c.setdefault('srv', 'test')
     return c
 
 
@@ -428,14 +433,28 @@ class KraError(Exception):
     pass
 
 
+def kra_base():
+    return KRA_SC if conf().get('srv') == 'sc' else KRA_TEST
+
+
 def kra_http(path, params=None):
-    p = {'access_token': KRA_TOKEN}
+    sc = conf().get('srv') == 'sc'
+    uid = dev_uuid()
+    p = {}
+    h = {'User-Agent': UA, 'Accept': 'application/json'}
+    if sc:
+        p.update({'uid': uid, 'ver': KRA_VER, 'lang': 'sk', 'v': '1'})
+        h['X-UID'] = uid
+        h['X-LANG'] = 'sk'
+        h['X-VER'] = KRA_VER
+        h['Accept'] = 'application/vnd.bbaron.kodi-plugin-v%s+json' % KRA_VER
+    else:
+        p['access_token'] = KRA_TOKEN
     if params:
         p.update(params)
-    url = (KRA_API + path) if path.startswith('/') else path
+    url = (kra_base() + path) if path.startswith('/') else path
     url += ('&' if '?' in url else '?') + urllib.parse.urlencode(p)
-    req = urllib.request.Request(url, headers={'User-Agent': UA,
-                                               'Accept': 'application/json'})
+    req = urllib.request.Request(url, headers=h)
     try:
         with urllib.request.urlopen(req, timeout=25) as r:
             raw = r.read().decode('utf-8', 'replace')
@@ -547,9 +566,7 @@ def kra_streams_list(media_id):
             continue
         if not s.get('available', True):
             continue
-        if prov == 'webshare' and not s.get('ident'):
-            continue
-        if prov == 'fastshare' and not s.get('download_url'):
+        if not s.get('ident'):
             continue
         out.append(s)
     out.sort(key=lambda s: (-kra_q(s.get('video')), -(int(s.get('size') or 0))))
@@ -576,10 +593,13 @@ def kra_best(streams):
 
 
 def kra_play(prm):
+    ident = prm.get('ident') or ''
+    if prm.get('fs') == '1' and ident:
+        return FS_FREE + ident + '|' + urllib.parse.urlencode(
+            {'User-Agent': UA, 'Referer': 'https://fastshare.cz/'})
     dl = prm.get('dl') or ''
     if dl:
         return dl
-    ident = prm.get('ident') or ''
     if not ident:
         raise KraError('chýba ident')
     c = creds()
@@ -651,6 +671,21 @@ def kra_detail(media_id):
 
 def kra_probe():
     out = []
+    out.append('server: %s' % conf().get('srv'))
+    for nm, base in (('test', KRA_TEST), ('sc', KRA_SC)):
+        try:
+            req = urllib.request.Request(
+                base + '/media/filter/v2/popular?type=movie&size=1&uid=%s&ver=%s&lang=sk&v=1'
+                % (dev_uuid(), KRA_VER),
+                headers={'User-Agent': UA, 'X-UID': dev_uuid(), 'X-LANG': 'sk',
+                         'X-VER': KRA_VER,
+                         'Accept': 'application/vnd.bbaron.kodi-plugin-v%s+json' % KRA_VER})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                out.append('%s: %d' % (nm, r.status))
+        except urllib.error.HTTPError as e:
+            out.append('%s: HTTP %d' % (nm, e.code))
+        except Exception as e:
+            out.append('%s FAIL: %s' % (nm, str(e)[:80]))
     try:
         d = kra_http('/media/filter/v2/popular', {'type': 'movie', 'size': 1,
                                                   'sort': 'popularity', 'order': 'desc'})
@@ -665,8 +700,7 @@ def kra_probe():
     mid = ''
     try:
         d = kra_http('/media/filter/v2/news', {'type': 'movie', 'size': 1,
-                                               'sort': 'dateAdded', 'order': 'desc',
-                                               'days': 60})
+                                               'sort': 'year', 'order': 'desc'})
         data = [x for x in (d.get('data') or []) if isinstance(x, dict)]
         mid = (data[0].get('_id') or '') if data else ''
         out.append('test film: %s' % (mid or 'žiadny'))
@@ -691,47 +725,32 @@ def kra_probe():
             try:
                 u = Ws(c['u'], c['p']).play_url(wslist[0].get('ident') or '')
                 out.append('WS odkaz OK, %d znakov' % len(u))
-                xbmc.log('MKRA odkaz: %s' % u.split('|')[0], xbmc.LOGWARNING)
             except Exception as e:
                 out.append('WS odkaz FAIL: %s' % str(e)[:200])
         fslist = [x for x in sl if kra_prov(x) == 'fastshare']
         if fslist:
-            dl = fslist[0].get('download_url') or ''
+            ident = fslist[0].get('ident') or ''
             try:
                 req = urllib.request.Request(
-                    dl, headers={'User-Agent': UA,
-                                 'Referer': 'https://fastshare.cloud/'})
+                    FS_FREE + ident,
+                    headers={'User-Agent': UA, 'Referer': 'https://fastshare.cz/'},
+                    method='HEAD')
                 with urllib.request.urlopen(req, timeout=25) as r:
-                    code = r.status
-                    ctype = r.headers.get('Content-Type') or '?'
-                    body = r.read(60000).decode('utf-8', 'replace')
-                out.append('FS %d, typ %s, %d znakov' % (code, ctype, len(body)))
-                low = body.lower()
-                kw = [k for k in ('stahnout', 'stáhnout', 'download', 'countdown',
-                                  'captcha', 'premium', 'rychlost', 'cekejte')
-                      if k in low]
-                out.append('kľúčové slová: %s' % (', '.join(kw) or 'žiadne'))
-                vids = re.findall(r'https?://[^\s"\'<>]+\.(?:mkv|mp4|avi)', body)
-                out.append('video URL: %d' % len(vids))
-                for v in vids[:2]:
-                    out.append('  ' + v[:150])
-                seen = []
-                for h in re.findall(r'(?:href|src|action)\s*=\s*["\']([^"\']{4,200})["\']', body):
-                    if h not in seen:
-                        seen.append(h)
-                out.append('odkazy:')
-                for h in seen[:8]:
-                    out.append('  ' + h[:120])
+                    out.append('FS free %d, typ %s, dĺžka %s' % (
+                        r.status, r.headers.get('Content-Type') or '?',
+                        r.headers.get('Content-Length') or '?'))
+            except urllib.error.HTTPError as e:
+                out.append('FS free FAIL HTTP %d' % e.code)
             except Exception as e:
-                out.append('FS FAIL: %s' % str(e)[:150])
+                out.append('FS free FAIL: %s' % str(e)[:150])
     try:
         res = hs_search('spider man')
         out.append('hellspy OK, nájdené: %d' % len(res))
     except Exception as e:
         out.append('hellspy FAIL: %s' % str(e)[:120])
     txt = '\n'.join(out)
-    xbmc.log('=== MKRA PROBE8 ===\n' + txt, xbmc.LOGWARNING)
-    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 8', txt)
+    xbmc.log('=== MKRA PROBE10 ===\n' + txt, xbmc.LOGWARNING)
+    xbmcgui.Dialog().textviewer('Diagnostika kra.sk 10', txt)
 
 
 def tmdb(path, **params):
@@ -952,8 +971,7 @@ try:
         if m == 'popular':
             prm['sort'] = 'popularity'
         elif m == 'news':
-            prm['sort'] = 'dateAdded'
-            prm['days'] = 60
+            prm['sort'] = 'year'
         elif m == 'trending':
             prm['sort'] = 'trending'
         elif m == 'genre':
@@ -1021,14 +1039,16 @@ try:
             s = kra_best(streams)
             xbmcplugin.setResolvedUrl(H, True, xbmcgui.ListItem(
                 path=kra_play({'ident': s.get('ident') or '',
-                               'dl': s.get('download_url') or ''})))
+                               'dl': s.get('download_url') or '',
+                               'fs': '1' if kra_prov(s) == 'fastshare' else ''})))
             sys.exit()
         for s in streams:
-            lbl = '%s · %s · %s · %s' % ('WS' if kra_prov(s) == 'webshare' else 'FS',
+            fs = '1' if kra_prov(s) == 'fastshare' else ''
+            lbl = '%s · %s · %s · %s' % ('WS' if not fs else 'FS',
                                          kra_qname(kra_q(s.get('video'))),
                                          kra_langs(s) or '?', kra_size(s.get('size')))
             add(lbl, 'krastream', {'ident': s.get('ident') or '',
-                                   'dl': s.get('download_url') or ''},
+                                   'dl': s.get('download_url') or '', 'fs': fs},
                 folder=False, play=True,
                 info={'plot': (s.get('name') or '')[:300],
                       'size': int(s.get('size') or 0)})
@@ -1038,7 +1058,7 @@ try:
     elif action == 'krastream':
         xbmcplugin.setResolvedUrl(H, True, xbmcgui.ListItem(
             path=kra_play({'ident': q.get('ident') or '',
-                           'dl': q.get('dl') or ''})))
+                           'dl': q.get('dl') or '', 'fs': q.get('fs') or ''})))
 
     elif action == 'kradiag':
         kra_probe()
@@ -1197,6 +1217,9 @@ try:
     elif action == 'settings':
         c = conf()
         d = xbmcgui.Dialog()
+        srv = d.input('Server: test / sc', defaultt=c['srv'])
+        if srv in ('test', 'sc'):
+            c['srv'] = srv
         pref = d.input('Dabing: any / cz / sk', defaultt=c['pref'])
         if pref in ('any', 'cz', 'sk'):
             c['pref'] = pref
@@ -1207,7 +1230,8 @@ try:
         if hs in ('0', '1'):
             c['hs_on'] = hs
         jsave(_conf_file, c)
-        d.ok('Nastavenia', 'Uložené: %s / %s / HS %s' % (c['pref'], c['minq'], c['hs_on']))
+        d.ok('Nastavenia', 'Uložené: %s / %s / %s / HS %s' %
+             (c['srv'], c['pref'], c['minq'], c['hs_on']))
 
     else:
         add('Filmy', 'movies')
