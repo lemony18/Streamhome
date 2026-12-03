@@ -316,50 +316,7 @@ def fmt(b):
     return '%d PB' % b
 
 
-def diag():
-    out = []
-    c = conf()
-    out.append('účet kra: %s' % ('áno' if (c.get('kru') and c.get('krp')) else 'nie'))
-    out.append('účet ws: %s' % ('áno' if creds() else 'nie'))
-    out.append('uuid: %s' % ('áno' if c.get('duuid') else 'nie'))
-    try:
-        out.append('login: %s' % ('OK' if kra_login() else 'FAIL'))
-    except Exception as e:
-        out.append('login FAIL: %s' % str(e)[:150])
-    try:
-        out.append('token: OK, %d znakov' % len(sc_token(True)))
-    except Exception as e:
-        out.append('token FAIL: %s' % str(e)[:150])
-    try:
-        d = sc_http('/')
-        k = [x for x in (d.get('menu') or []) if isinstance(x, dict)]
-        out.append('menu /: OK, položiek %d' % len(k))
-        out.append('menu /: %s' % json.dumps(d.get('system') or {}, ensure_ascii=False)[:200])
-    except Exception as e:
-        out.append('menu / FAIL: %s' % str(e)[:200])
-    try:
-        d = sc_http('/FMovies')
-        k = [x for x in (d.get('menu') or []) if isinstance(x, dict)]
-        out.append('menu /FMovies: OK, položiek %d' % len(k))
-        out.append('prvé: %s' % ' | '.join(str(x.get('i18n_info', {}).get('sk', {}).get('title'))
-                                            for x in k[:6]))
-    except Exception as e:
-        out.append('menu /FMovies FAIL: %s' % str(e)[:200])
-    try:
-        d = sc_http('/FMovies/search?search=matrix')
-        k = [x for x in (d.get('menu') or []) if isinstance(x, dict)]
-        out.append('search: OK, výsledkov %d' % len(k))
-    except Exception as e:
-        out.append('search FAIL: %s' % str(e)[:200])
-    txt = '\n'.join(out)
-    xbmc.log('=== SCPRO DIAG ===\n' + txt, xbmc.LOGWARNING)
-    xbmcgui.Dialog().textviewer('Diagnostika SC Kino', txt)
-
-def probe(url, tok):
-    req = urllib.request.Request(url, headers={'User-Agent': UA,
-                                               'X-UUID': dev_uuid(),
-                                               'X-AUTH-TOKEN': tok,
-                                               'Accept': 'application/json'})
+/json'})
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             body = r.read(200).decode('utf-8', 'replace').replace('\n', ' ')
