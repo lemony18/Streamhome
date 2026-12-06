@@ -10,6 +10,7 @@ _creds_file = os.path.join(_data_dir, 'creds.json')
 _conf_file = os.path.join(_data_dir, 'conf.json')
 _hist_file = os.path.join(_data_dir, 'hist.json')
 _static_file = os.path.join(_data_dir, 'menu.json')
+_tok_file = os.path.join(_data_dir, 'token.txt')
 _icon = os.path.join(_addon.getAddonInfo('path'), 'icon3.png')
 
 SC_API = 'https://stream-cinema.online/kodi'
@@ -60,6 +61,28 @@ def conf():
     c.setdefault('download_path', '')
     c.setdefault('skin', 'skin.estuary')
     return c
+
+
+def wst():
+    t = (conf().get('wst') or '').strip()
+    if t:
+        return t
+    try:
+        with open(_tok_file, encoding='utf-8') as f:
+            t = f.read().strip()
+        if t:
+            return t
+    except Exception:
+        pass
+    return ''
+
+
+def wst_src():
+    if (conf().get('wst') or '').strip():
+        return 'nastavenia'
+    if os.path.exists(_tok_file):
+        return 'subor'
+    return 'ziadny'
 
 
 def creds():
@@ -158,7 +181,7 @@ class Ws:
     def login(self):
         if self.tok:
             return self.tok
-        t = conf().get('wst') or ''
+        t = wst()
         if t:
             self.tok = t
             return t
@@ -230,7 +253,7 @@ def kra_login():
 
 def sc_token(force=False):
     c = conf()
-    w = c.get('wst') or ''
+    w = wst()
     if w and not force:
         return w
     t = '' if force else (c.get('sctok') or '')
@@ -369,17 +392,16 @@ def diag():
     c = conf()
     out.append('ucet kra: %s' % ('ano' if (c.get('kru') and c.get('krp')) else 'nie'))
     out.append('ucet ws: %s' % ('ano' if creds() else 'nie'))
-    out.append('wst token: %s (%d znakov)' % ('ano' if c.get('wst') else 'nie',
-                                              len(c.get('wst') or '')))
+    out.append('wst token: %s (%d znakov, %s)'
+               % ('ano' if wst() else 'nie', len(wst()), wst_src()))
+    out.append('token.txt: %s' % _tok_file)
     try:
         out.append('login: %s' % ('OK' if kra_login() else 'FAIL'))
     except Exception as e:
         out.append('login FAIL: %s' % str(e)[:120])
 
-    tok = ''
-    if c.get('wst'):
-        tok = c['wst']
-    else:
+    tok = wst()
+    if not tok:
         try:
             body = urllib.parse.urlencode({'krt': c.get('krt') or kra_login(),
                                            'ver': SC_VER, 'uid': dev_uuid(),
