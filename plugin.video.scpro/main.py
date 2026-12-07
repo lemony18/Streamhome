@@ -18,7 +18,6 @@ _TOK_PATHS = [
     '/sdcard/Download/token.txt',
     os.path.join(_data_dir, 'token.txt'),
 ]
-
 _icon = os.path.join(_addon.getAddonInfo('path'), 'icon3.png')
 
 SC_API = 'https://stream-cinema.online/kodi'
@@ -268,15 +267,22 @@ def kra_login():
     c = conf()
     if not (c.get('kru') and c.get('krp')):
         raise ScError('chyba kra.sk ucet v nastaveniach')
-    d = kra_post(KRA_API + '/api/user/login',
-                 {'data': {'username': c['kru'], 'password': c['krp']}})
-    sid = d.get('session_id') or ''
-    if not sid:
-        raise ScError('kra login: %s' % str(d.get('error') or d)[:120])
-    c = conf()
-    c['krt'] = sid
-    jsave(_conf_file, c)
-    return sid
+    last = ''
+    for keys in (('username', 'password'), ('email', 'password'), ('login', 'password')):
+        try:
+            d = kra_post(KRA_API + '/api/user/login',
+                         {'data': {keys[0]: c['kru'], keys[1]: c['krp']}})
+        except Exception as e:
+            last = str(e)[:60]
+            continue
+        sid = d.get('session_id') or ''
+        if sid:
+            c = conf()
+            c['krt'] = sid
+            jsave(_conf_file, c)
+            return sid
+        last = str(d.get('error') or d)[:80]
+    raise ScError('kra login: %s' % (last or 'zlyhalo'))
 
 
 def sc_token(force=False):
@@ -460,9 +466,68 @@ def diag():
         sep = '&' if '?' in p else '?'
         out.append('%s -> %s' % (p, probe(SC_API + p + sep + qs, tok)))
 
+    items = []
+    try:
+        d = json.loads(_sc_get(SC_API + '/FMovies/latest?' + qs, tok))
+        items = d.get('menu') or []
+        if items:
+            it0 = items[0]
+            out.append('item keys: %s' % ', '.join(sorted(it0.keys())))
+            out.append('item art: %s' % str(it0.get('art'))[:200])
+            out.append('item url: %s' % str(it0.get('url'))[:120])
+    except Exception as e:
+        out.append('item dump FAIL: %s' % str(e)[:80])
+    try:
+        if items:
+            du = items[0].get('url') or ''
+            if du:
+                sep2 = '&' if '?' in du else '?'
+                dd = json.loads(_sc_get(SC_API + du + sep2 + qs, tok))
+                out.append('detail keys: %s' % ', '.join(sorted(dd.keys())))
+                st = dd.get('strms') or []
+                out.append('strms: %d' % len(st))
+                if st:
+                    out.append('strm0: %s' % str(st[0])[:200])
+    except Exception as e:
+        out.append('detail dump FAIL: %s' % str(e)[:80])
+
     txt = '\n'.join(out)
     xbmc.log('=== SCPRO DIAG ===\n' + txt, xbmc.LOGWARNING)
     xbmcgui.Dialog().textviewer('Diagnostika SC Kino', txt)
+
+
+_ART_KEYS = ('poster', 'thumb', 'cover', 'image', 'img', 'fanart', 'icon')
+
+
+def _img(v):
+    if not isinstance(v, str) or not v:
+        return ''
+    if v.startswith('//'):
+        return 'https:' + v
+    if v.startswith('/'):
+        return 'https://stream-cinema.online' + v
+    return v
+
+
+def _art(i):
+    a = i.get('art')
+    out = {}
+    if isinstance(a, dict):
+        for k, v in a.items():
+            u = _img(v)
+            if u:
+                out[k] = u
+    elif isinstance(a, str):
+        u = _img(a)
+        if u:
+            out['poster'] = u
+    for k in _ART_KEYS:
+        u = _img(i.get(k))
+        if u and k not in out:
+            out[k] = u
+    if not out:
+        out = {'icon': _icon}
+    return out
 
 
 def add(label, act, params=None, folder=True, art=None, info=None, play=False,
@@ -653,7 +718,7 @@ def render(d, cur):
             title = 'Dalsia strana'
         if not title:
             continue
-        art = i.get('art') or {'icon': _icon}
+        art = _art(i)
         plot = _i18n(i, 'plot')
         info = {'plot': plot[:400]} if plot else None
         stl = i.get('sorttitle')
