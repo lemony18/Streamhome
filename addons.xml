@@ -37,7 +37,7 @@
       </assets>
     </extension>
   </addon>
-  <addon id="plugin.video.scpro" name="SC Kino" version="0.1.23" provider-name="lemony18">
+  <addon id="plugin.video.scpro" name="SC Kino" version="0.1.24" provider-name="lemony18">
     <requires>
       <import addon="xbmc.python" version="3.0.0"/>
     </requires>
