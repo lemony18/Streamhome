@@ -406,7 +406,7 @@ def _fetch_ident(u, tok):
     if isinstance(d, dict):
         for src in (d.get('data'), d):
             if isinstance(src, dict):
-                i = _pick(src, ('ident', 'id', 'hash', 'code'))
+                i = _pick(src, ('ident', 'v1', 'v2', 'hash', 'code', 'id'))
                 if i:
                     return i, '', 'ident'
                 lk = _pick(src, ('link', 'url', 'stream', 'src'))
